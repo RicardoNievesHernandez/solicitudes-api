@@ -1,0 +1,61 @@
+# Infraestructura local: PostgreSQL, Redis y RabbitMQ.
+# Compose lee .env automáticamente; cada variable tiene un valor por defecto
+# para que funcione aun sin .env.
+name: solicitudes-api
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-solicitudes}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-solicitudes}
+      POSTGRES_DB: ${POSTGRES_DB:-solicitudes}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    restart: unless-stopped
+    # Usuario propio: "guest" solo acepta conexiones desde el propio contenedor.
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-solicitudes}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-solicitudes}
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  postgres-data:
+  redis-data:
+  rabbitmq-data:

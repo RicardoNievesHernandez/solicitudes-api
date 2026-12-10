@@ -1,0 +1,58 @@
+[project]
+name = "solicitudes-api"
+version = "0.1.0"
+description = "API de solicitudes de servicio con FastAPI, PostgreSQL, Redis y RabbitMQ"
+readme = "README.md"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+  "fastapi>=0.166",
+  "uvicorn[standard]>=0.56",
+  "pydantic>=2.14",
+  "pydantic-settings>=2.16",
+]
+
+[dependency-groups]
+dev = [
+  "ruff>=0.17",
+  "mypy>=2.4",
+  "pytest>=9.2",
+  "pytest-asyncio>=1.5",
+  "httpx>=0.29",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# Obligatorio: el nombre del proyecto (solicitudes-api) no coincide con el del paquete.
+module-name = "service_requests"
+
+[tool.ruff]
+target-version = "py314"
+line-length = 88
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["service_requests"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+mypy_path = "src"
+plugins = ["pydantic.mypy"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: requiere Docker (testcontainers)"]
