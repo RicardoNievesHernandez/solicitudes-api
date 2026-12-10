@@ -1,0 +1,2 @@
+# Normaliza los finales de línea a LF en el repositorio (evita sorpresas con CRLF en Windows).
+* text=auto eol=lf

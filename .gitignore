@@ -1,0 +1,25 @@
+# Entorno virtual y bytecode
+.venv/
+__pycache__/
+*.py[cod]
+
+# Variables locales (usa .env.example como plantilla)
+.env
+
+# Cachés de herramientas
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Artefactos de build
+dist/
+build/
+*.egg-info/
+
+# Editores y sistema operativo
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
