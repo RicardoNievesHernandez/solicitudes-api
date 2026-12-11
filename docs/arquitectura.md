@@ -19,7 +19,7 @@ El cliente nunca espera el procesamiento. Solo recibe el `id` de la solicitud y 
 | Componente | Tecnología | Responsabilidad | Día |
 |---|---|---|---|
 | **API** | FastAPI + Uvicorn | Recibe, valida y consulta solicitudes. Registra el evento en el outbox. | 1-2 |
-| **PostgreSQL** | PostgreSQL 16, SQLAlchemy 2.0 async, Alembic | Fuente de verdad: solicitudes, catálogo de tipos, outbox e inbox. | 2 |
+| **PostgreSQL** | PostgreSQL 16, SQLAlchemy 2.1 async, Alembic | Fuente de verdad: solicitudes, catálogo de tipos, outbox e inbox. | 2 |
 | **Redis** | Redis 7 (`redis.asyncio`) | Cache de lectura (cache-aside) para `GET /service-requests/{id}`. | 3 |
 | **Outbox relay** | Proceso Python aparte + aio-pika | Lee eventos pendientes del outbox y los publica en RabbitMQ. | 3 |
 | **RabbitMQ** | RabbitMQ 3 | Transporta eventos: cola principal, cola de reintento y DLQ. | 3 |
@@ -218,20 +218,32 @@ solicitudes-api/
 │   ├── config.py            # Settings (variables de entorno)
 │   ├── observability.py     # structlog + OpenTelemetry
 │   ├── api/
-│   │   ├── deps.py          # dependencias Depends: settings y, más adelante, sesión y cache
-│   │   └── health.py        # liveness (/health) y readiness (/health/ready)
+│   │   ├── deps.py          # dependencias Depends: settings, sesión por request, servicio y, más adelante, cache
+│   │   ├── errors.py        # errores en formato Problem Details (RFC 9457)
+│   │   ├── health.py        # liveness (/health) y readiness (/health/ready)
+│   │   └── service_requests.py  # endpoints /service-requests
 │   ├── schemas/
 │   ├── domain/
+│   │   ├── service_request.py   # estados y transiciones válidas
+│   │   └── errors.py        # errores de dominio
 │   ├── services/
-│   │   └── readiness.py     # chequeos de disponibilidad (Protocol) en paralelo
+│   │   ├── readiness.py     # chequeos de disponibilidad (Protocol) en paralelo
+│   │   └── service_requests.py  # caso de uso + Protocols de repositorios
 │   ├── repositories/
+│   │   ├── request_types.py
+│   │   └── service_requests.py
 │   ├── db/
+│   │   ├── models.py        # RequestType, ServiceRequest, Outbox
+│   │   ├── session.py       # engine async y sessionmaker
+│   │   └── readiness.py     # chequeo de Postgres (SELECT 1)
 │   ├── cache/
 │   ├── messaging/           # incluye outbox_relay.py (proceso)
 │   ├── integrations/
 │   └── worker/              # __main__.py (proceso)
 ├── mock_internal_api/       # solo desarrollo; no va en la imagen de producción
 ├── migrations/              # Alembic
+├── scripts/
+│   └── migrate.sh           # alembic upgrade head (contenedores y CI)
 ├── tests/
 │   ├── unit/                # sin Docker
 │   └── integration/         # con testcontainers (@pytest.mark.integration)
