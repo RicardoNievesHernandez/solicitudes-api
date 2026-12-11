@@ -27,7 +27,8 @@ def app(settings: Settings) -> Iterator[FastAPI]:
 
 @pytest.fixture
 async def client(app: FastAPI) -> AsyncIterator[AsyncClient]:
-    # ASGITransport no ejecuta el lifespan; hoy está vacío, así que no importa.
+    # ASGITransport no ejecuta el lifespan (no se crea el engine): las pruebas
+    # sustituyen las dependencias que lo usan con `app.dependency_overrides`.
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as http_client:

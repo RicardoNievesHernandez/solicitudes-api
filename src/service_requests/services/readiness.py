@@ -1,8 +1,9 @@
 """Readiness: verifica que las dependencias de la API respondan.
 
-Hoy cada chequeo es una conexión TCP al host/puerto del servicio. Los días 2 y 3
-se reemplazan por chequeos reales (`SELECT 1`, `PING`, conexión AMQP) sin tocar
-el router: basta con otra implementación de `ReadinessCheck`.
+Postgres ya se verifica con `SELECT 1` real (`db/readiness.py`). Redis y RabbitMQ
+siguen con una conexión TCP al host/puerto; el día 3 pasan a chequeos reales
+(`PING`, conexión AMQP) sin tocar el router: basta con otra implementación de
+`ReadinessCheck`.
 """
 
 import asyncio
