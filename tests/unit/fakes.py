@@ -5,6 +5,10 @@ import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from typing import Any
+
+from aio_pika import Message
+from aio_pika.abc import HeadersType
 
 from service_requests.db.models import Outbox, RequestType, ServiceRequest
 from service_requests.domain.service_request import ServiceRequestStatus
@@ -91,6 +95,7 @@ class FakeServiceRequestCache:
         self.items: dict[uuid.UUID, ServiceRequestRead] = {}
         self.fail_get = False
         self.fail_set = False
+        self.fail_invalidate = False
         self.gets = 0
         self.sets = 0
         self.invalidations = 0
@@ -108,6 +113,8 @@ class FakeServiceRequestCache:
         self.items[service_request.id] = service_request
 
     async def invalidate(self, service_request_id: uuid.UUID) -> None:
+        if self.fail_invalidate:
+            raise CacheUnavailable("delete") from ConnectionError()
         self.invalidations += 1
         self.items.pop(service_request_id, None)
 
@@ -179,3 +186,174 @@ class RecordingPublisher:
         while len(self.published) < count:
             self._changed.clear()
             await self._changed.wait()
+
+
+# --- Worker (día 4) ---
+
+
+def make_service_request(
+    type_code: str = "DOCUMENT_PROCESSING",
+    status: ServiceRequestStatus = ServiceRequestStatus.PENDING,
+    payload: dict[str, Any] | None = None,
+) -> ServiceRequest:
+    """Solicitud con id y fechas, como la devolvería la base."""
+    now = datetime.now(UTC)
+    return ServiceRequest(
+        id=uuid.uuid4(),
+        type_code=type_code,
+        payload=payload if payload is not None else {},
+        status=status,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+class FakeProcessingRepository:
+    """Solicitudes e inbox en memoria; `scope()` simula `processing_transaction`.
+
+    - `fail_on_enter`: el scope falla al abrirse (Postgres caído).
+    - `mark_processed_result`: fuerza lo que devuelve `mark_processed` (p. ej.
+      False para simular que otro worker ganó).
+    """
+
+    def __init__(self, *service_requests: ServiceRequest) -> None:
+        self.items = {item.id: item for item in service_requests}
+        self.inbox: set[str] = set()
+        self.commits = 0
+        self.rollbacks = 0
+        self.fail_on_enter = False
+        self.mark_processed_result: bool | None = None
+
+    async def is_processed(self, message_id: str) -> bool:
+        return message_id in self.inbox
+
+    async def get_for_update(
+        self, service_request_id: uuid.UUID
+    ) -> ServiceRequest | None:
+        return self.items.get(service_request_id)
+
+    async def mark_processed(self, message_id: str) -> bool:
+        if self.mark_processed_result is not None:
+            return self.mark_processed_result
+        if message_id in self.inbox:
+            return False
+        self.inbox.add(message_id)
+        return True
+
+    @asynccontextmanager
+    async def scope(self) -> AsyncIterator[FakeProcessingRepository]:
+        if self.fail_on_enter:
+            raise ConnectionError("postgres down")
+        try:
+            yield self
+        except BaseException:
+            self.rollbacks += 1
+            raise
+        else:
+            self.commits += 1
+
+
+class RecordingHandler:
+    """Handler que devuelve `result` y cuenta las llamadas."""
+
+    def __init__(self, result: dict[str, Any] | None = None) -> None:
+        self.result = result if result is not None else {"ok": True}
+        self.calls: list[ServiceRequest] = []
+
+    async def handle(self, service_request: ServiceRequest) -> dict[str, Any]:
+        self.calls.append(service_request)
+        return self.result
+
+
+class FailingHandler:
+    """Handler que lanza `error` las primeras `times` veces (siempre si es None)."""
+
+    def __init__(
+        self,
+        error: Exception,
+        *,
+        times: int | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        self.error = error
+        self.times = times
+        self.result = result if result is not None else {"ok": True}
+        self.calls = 0
+
+    async def handle(self, service_request: ServiceRequest) -> dict[str, Any]:
+        self.calls += 1
+        if self.times is None or self.calls <= self.times:
+            raise self.error
+        return self.result
+
+
+class FakeIncomingMessage:
+    """Mensaje AMQP entrante falso: registra ack/nack/reject."""
+
+    def __init__(
+        self,
+        body: bytes,
+        *,
+        message_id: str | None = "msg-1",
+        correlation_id: str | None = "req-1",
+        headers: HeadersType | None = None,
+        ack_error: Exception | None = None,
+    ) -> None:
+        self.body = body
+        self.message_id = message_id
+        self.correlation_id = correlation_id
+        self.headers: HeadersType = headers if headers is not None else {}
+        self.content_type = "application/json"
+        self.content_encoding = "utf-8"
+        self.type = "service_request.created"
+        self.timestamp = datetime(2026, 12, 14, tzinfo=UTC)
+        self.ack_error = ack_error
+        self.acks = 0
+        self.nacks: list[bool] = []
+        self.rejects: list[bool] = []
+
+    async def ack(self, multiple: bool = False) -> None:
+        if self.ack_error is not None:
+            raise self.ack_error
+        self.acks += 1
+
+    async def nack(self, multiple: bool = False, requeue: bool = True) -> None:
+        self.nacks.append(requeue)
+
+    async def reject(self, requeue: bool = False) -> None:
+        self.rejects.append(requeue)
+
+
+class RecordingExchange:
+    """Exchange falso: guarda lo publicado o falla con `error`."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.published: list[tuple[Message, str, bool, float | None]] = []
+
+    async def publish(
+        self,
+        message: Message,
+        routing_key: str,
+        *,
+        mandatory: bool = True,
+        immediate: bool = False,
+        # Misma firma que aio-pika (por eso el parámetro se llama timeout).
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> None:
+        if self.error is not None:
+            raise self.error
+        self.published.append((message, routing_key, mandatory, timeout))
+
+
+class FakeClock:
+    """Reloj controlado por la prueba (reemplaza a `time.monotonic`)."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds

@@ -12,7 +12,7 @@ from service_requests.db.models import Base
 
 pytestmark = pytest.mark.integration
 
-BUSINESS_TABLES = {"request_types", "service_requests", "outbox"}
+BUSINESS_TABLES = {"request_types", "service_requests", "outbox", "inbox"}
 
 
 async def _tables(connection: AsyncConnection) -> set[str]:
@@ -43,7 +43,7 @@ async def test_upgrade_downgrade_upgrade(engine: AsyncEngine) -> None:
         version = await connection.scalar(
             text("SELECT version_num FROM alembic_version")
         )
-        assert version == "0003"
+        assert version == "0004"
 
 
 async def test_models_match_migrations(engine: AsyncEngine) -> None:
@@ -88,3 +88,24 @@ async def test_outbox_request_id_column(engine: AsyncEngine) -> None:
     request_id = found["request_id"]
     assert request_id["nullable"] is True
     assert str(request_id["type"]) == "VARCHAR(64)"
+
+
+async def test_inbox_table(engine: AsyncEngine) -> None:
+    def describe(
+        sync_connection: Connection,
+    ) -> tuple[dict[str, dict[str, object]], dict[str, object]]:
+        inspector = inspect(sync_connection)
+        columns = {c["name"]: dict(c) for c in inspector.get_columns("inbox")}
+        return columns, dict(inspector.get_pk_constraint("inbox"))
+
+    async with engine.connect() as connection:
+        columns, pk = await connection.run_sync(describe)
+
+    assert pk["name"] == "pk_inbox"
+    assert pk["constrained_columns"] == ["message_id"]
+    assert str(columns["message_id"]["type"]) == "VARCHAR(255)"
+    processed_at = columns["processed_at"]
+    assert str(processed_at["type"]) == "TIMESTAMP"
+    assert getattr(processed_at["type"], "timezone", False) is True
+    assert processed_at["nullable"] is False
+    assert processed_at["default"] == "now()"

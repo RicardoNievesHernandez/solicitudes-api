@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 def create_app() -> FastAPI:
     """Construye la aplicación FastAPI con logs, middleware, routers y errores."""
     configure_logging(get_settings().log_level)
-    app = FastAPI(title="solicitudes-api", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="solicitudes-api", version="0.4.0", lifespan=lifespan)
     app.add_middleware(RequestIdMiddleware)
     register_exception_handlers(app)
     app.include_router(health.router)

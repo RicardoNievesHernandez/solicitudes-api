@@ -44,7 +44,7 @@ def cache_key(service_request_id: UUID) -> str:
 class RedisServiceRequestCache:
     """Cumple `ServiceRequestCache`. Traduce los errores de Redis a `CacheUnavailable`.
 
-    `invalidate` lo usará el worker (día 4) al cambiar el estado.
+    `invalidate` lo usa el worker cada vez que cambia el estado de una solicitud.
     """
 
     def __init__(self, client: Redis, ttl_seconds: int) -> None:

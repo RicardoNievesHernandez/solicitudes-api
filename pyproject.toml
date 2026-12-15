@@ -1,6 +1,6 @@
 [project]
 name = "solicitudes-api"
-version = "0.3.0"
+version = "0.4.0"
 description = "API de solicitudes de servicio con FastAPI, PostgreSQL, Redis y RabbitMQ"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
@@ -15,6 +15,8 @@ dependencies = [
   "redis>=8.2",
   "aio-pika>=10.2.3",
   "structlog>=26.1",
+  "httpx>=0.29,<1",
+  "tenacity>=9.1",
 ]
 
 [dependency-groups]
@@ -23,7 +25,6 @@ dev = [
   "mypy>=2.4",
   "pytest>=9.2",
   "pytest-asyncio>=1.5",
-  "httpx>=0.29",
   "testcontainers>=4.15",
 ]
 
@@ -44,7 +45,7 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["service_requests"]
+known-first-party = ["service_requests", "mock_internal_api"]
 
 [tool.mypy]
 python_version = "3.14"
@@ -59,6 +60,8 @@ warn_required_dynamic_aliases = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Raíz del repo en sys.path: las pruebas importan mock_internal_api (fuera de src/).
+pythonpath = ["."]
 addopts = ["-ra", "--strict-markers"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
