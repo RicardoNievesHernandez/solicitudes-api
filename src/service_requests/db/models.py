@@ -98,7 +98,8 @@ class ServiceRequest(Base):
 class Outbox(Base):
     """Eventos pendientes de publicar en RabbitMQ (patrón Transactional Outbox).
 
-    Hoy solo existe la tabla; la API empieza a escribir en ella el día 3.
+    La API escribe el evento en la misma transacción que la solicitud; el outbox
+    relay (proceso aparte) lo publica y llena `published_at`.
     """
 
     __tablename__ = "outbox"
@@ -117,3 +118,5 @@ class Outbox(Base):
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     published_at: Mapped[datetime | None]
+    # X-Request-ID de la petición que originó el evento (viaja como correlation_id).
+    request_id: Mapped[str | None] = mapped_column(String(64))

@@ -1,11 +1,16 @@
-"""Los 3 endpoints de solicitudes contra PostgreSQL real."""
+"""Los 3 endpoints de solicitudes contra PostgreSQL (y Redis) reales."""
 
 import uuid
 
 import pytest
+from app_helpers import app_client
 from httpx import AsyncClient
+from redis.asyncio import Redis
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from service_requests.config import Settings
+from service_requests.repositories.outbox import SqlAlchemyOutboxRepository
 
 pytestmark = pytest.mark.integration
 
@@ -44,6 +49,7 @@ async def test_create_201_and_get(db_client: AsyncClient) -> None:
     fetched = await db_client.get(f"/service-requests/{created['id']}")
 
     assert fetched.status_code == 200
+    assert fetched.headers["x-cache"] == "MISS"
     assert fetched.json() == created
 
 
@@ -113,3 +119,63 @@ async def test_list_size_over_100_422(db_client: AsyncClient) -> None:
 
     assert response.status_code == 422
     assert response.headers["content-type"] == PROBLEM_JSON
+
+
+async def test_create_writes_outbox_in_same_transaction(
+    db_client: AsyncClient, engine: AsyncEngine
+) -> None:
+    response = await db_client.post(
+        "/service-requests",
+        json={"type_code": "DOCUMENT_PROCESSING", "payload": {"k": "v"}},
+        headers={"X-Request-ID": "it-req-1"},
+    )
+    created = response.json()
+
+    async with engine.connect() as connection:
+        rows = (
+            await connection.execute(
+                text(
+                    "SELECT aggregate_id, event_type, payload, request_id, "
+                    "published_at FROM outbox"
+                )
+            )
+        ).all()
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert str(row.aggregate_id) == created["id"]
+    assert row.event_type == "service_request.created"
+    assert row.payload == {
+        "service_request_id": created["id"],
+        "type_code": "DOCUMENT_PROCESSING",
+    }
+    assert row.request_id == "it-req-1"
+    assert row.published_at is None
+
+
+async def test_outbox_failure_rolls_back_request(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
+    engine: AsyncEngine,
+) -> None:
+    async def failing_add(self: SqlAlchemyOutboxRepository, message: object) -> None:
+        raise RuntimeError("outbox down")
+
+    monkeypatch.setattr(SqlAlchemyOutboxRepository, "add", failing_add)
+
+    async with app_client(
+        settings, sessionmaker, redis_client, raise_app_exceptions=False
+    ) as client:
+        response = await client.post(
+            "/service-requests",
+            json={"type_code": "DOCUMENT_PROCESSING", "payload": {}},
+        )
+
+    assert response.status_code == 500
+    assert response.headers["content-type"] == PROBLEM_JSON
+    async with engine.connect() as connection:
+        outbox = await connection.scalar(text("SELECT count(*) FROM outbox"))
+    assert await _count(engine) == 0
+    assert outbox == 0

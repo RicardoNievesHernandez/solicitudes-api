@@ -2,12 +2,14 @@
 
 import pytest
 from pydantic import ValidationError
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from service_requests.api.deps import get_readiness_checks
+from service_requests.cache.readiness import RedisCheck
 from service_requests.config import Settings
 from service_requests.db.readiness import PostgresCheck
-from service_requests.services.readiness import TcpCheck
+from service_requests.messaging.readiness import RabbitMQCheck
 
 SETTINGS_VARS = (
     "POSTGRES_HOST",
@@ -19,6 +21,15 @@ SETTINGS_VARS = (
     "REDIS_PORT",
     "RABBITMQ_HOST",
     "RABBITMQ_PORT",
+    "RABBITMQ_USER",
+    "RABBITMQ_PASSWORD",
+    "RABBITMQ_VHOST",
+    "RABBITMQ_PUBLISH_TIMEOUT_SECONDS",
+    "CACHE_TTL_SECONDS",
+    "REDIS_TIMEOUT_SECONDS",
+    "OUTBOX_POLL_INTERVAL_SECONDS",
+    "OUTBOX_BATCH_SIZE",
+    "LOG_LEVEL",
     "HEALTH_CHECK_TIMEOUT_SECONDS",
 )
 
@@ -42,6 +53,14 @@ def test_settings_defaults() -> None:
     assert settings.redis_port == 6379
     assert settings.rabbitmq_port == 5672
     assert settings.health_check_timeout_seconds == 2.0
+    assert settings.cache_ttl_seconds == 60
+    assert settings.redis_timeout_seconds == 0.5
+    assert settings.outbox_poll_interval_seconds == 1.0
+    assert settings.outbox_batch_size == 50
+    assert settings.rabbitmq_publish_timeout_seconds == 5.0
+    assert settings.rabbitmq_user == "solicitudes"
+    assert settings.rabbitmq_vhost == "/"
+    assert settings.log_level == "INFO"
 
 
 def test_settings_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -81,6 +100,48 @@ def test_settings_ignores_unknown_vars(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Settings(_env_file=None).postgres_host == "localhost"
 
 
+def test_rabbitmq_url_escapes_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RABBITMQ_PASSWORD", "p@ss:w/rd%")
+
+    url = Settings(_env_file=None).rabbitmq_url
+
+    assert url == "amqp://solicitudes:p%40ss%3Aw%2Frd%25@localhost:5672/%2F"
+
+
+def test_redis_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings(_env_file=None).redis_url == "redis://localhost:6379/0"
+
+    monkeypatch.setenv("REDIS_HOST", "cache")
+    monkeypatch.setenv("REDIS_PORT", "16379")
+
+    assert Settings(_env_file=None).redis_url == "redis://cache:16379/0"
+
+
+def test_settings_repr_hides_rabbitmq_password(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RABBITMQ_PASSWORD", "conejo-secreto")
+
+    assert "conejo-secreto" not in repr(Settings(_env_file=None))
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("LOG_LEVEL", "verbose"),
+        ("OUTBOX_BATCH_SIZE", "0"),
+        ("REDIS_TIMEOUT_SECONDS", "0"),
+    ],
+)
+def test_settings_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
 async def test_get_readiness_checks_builds_checks() -> None:
     settings = Settings(
         _env_file=None,
@@ -93,15 +154,17 @@ async def test_get_readiness_checks_builds_checks() -> None:
         health_check_timeout_seconds=1.5,
     )
 
-    # Crear el engine no abre conexiones.
+    # Ni el engine ni el cliente de Redis abren conexiones al crearse.
     engine = create_async_engine(settings.database_url)
+    redis = Redis.from_url(settings.redis_url)
     try:
-        checks = get_readiness_checks(settings, engine)
+        checks = get_readiness_checks(settings, engine, redis)
     finally:
         await engine.dispose()
+        await redis.aclose()
 
     assert checks == [
         PostgresCheck(engine, 1.5),
-        TcpCheck("redis", "cache", 16379, 1.5),
-        TcpCheck("rabbitmq", "mq", 15672, 1.5),
+        RedisCheck(redis, 1.5),
+        RabbitMQCheck(settings.rabbitmq_url, 1.5),
     ]

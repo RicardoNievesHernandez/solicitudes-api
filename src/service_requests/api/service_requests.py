@@ -1,15 +1,16 @@
 """Endpoints de solicitudes de servicio.
 
-El router no conoce SQLAlchemy: recibe `ServiceRequestService` por `Depends`.
+El router no conoce SQLAlchemy ni Redis: recibe `ServiceRequestService` por
+`Depends`.
 """
 
 from http import HTTPStatus
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Response
 
-from service_requests.api.deps import ServiceRequestServiceDep
+from service_requests.api.deps import RequestIdDep, ServiceRequestServiceDep
 from service_requests.api.errors import problem_responses
 from service_requests.domain.service_request import ServiceRequestStatus
 from service_requests.schemas.pagination import Page
@@ -19,6 +20,18 @@ from service_requests.schemas.service_requests import (
 )
 
 router = APIRouter(prefix="/service-requests", tags=["service-requests"])
+
+# Documenta en OpenAPI el header X-Cache del 200 de GET /service-requests/{id}.
+X_CACHE_RESPONSE: dict[int | str, dict[str, Any]] = {
+    HTTPStatus.OK: {
+        "headers": {
+            "X-Cache": {
+                "description": "HIT, MISS o BYPASS (Redis no respondió)",
+                "schema": {"type": "string", "enum": ["HIT", "MISS", "BYPASS"]},
+            }
+        }
+    }
+}
 
 
 @router.post(
@@ -30,13 +43,14 @@ router = APIRouter(prefix="/service-requests", tags=["service-requests"])
 async def create_service_request(
     body: ServiceRequestCreate,
     service: ServiceRequestServiceDep,
+    request_id: RequestIdDep,
     response: Response,
 ) -> ServiceRequestRead:
-    """Crea una solicitud en estado `PENDING`.
+    """Crea una solicitud en estado `PENDING` y su evento en el outbox.
 
     Responde 422 si el `type_code` no existe o está inactivo.
     """
-    created = await service.create(body.type_code, body.payload)
+    created = await service.create(body.type_code, body.payload, request_id=request_id)
     response.headers["Location"] = f"/service-requests/{created.id}"
     # Se convierte aquí, antes del commit, sin depender de cargas perezosas.
     return ServiceRequestRead.model_validate(created)
@@ -45,14 +59,22 @@ async def create_service_request(
 @router.get(
     "/{service_request_id}",
     response_model=ServiceRequestRead,
-    responses=problem_responses(HTTPStatus.NOT_FOUND, HTTPStatus.UNPROCESSABLE_CONTENT),
+    responses={
+        **X_CACHE_RESPONSE,
+        **problem_responses(HTTPStatus.NOT_FOUND, HTTPStatus.UNPROCESSABLE_CONTENT),
+    },
 )
 async def get_service_request(
-    service_request_id: UUID, service: ServiceRequestServiceDep
+    service_request_id: UUID, service: ServiceRequestServiceDep, response: Response
 ) -> ServiceRequestRead:
-    """Devuelve una solicitud por su id (404 si no existe)."""
-    service_request = await service.get(service_request_id)
-    return ServiceRequestRead.model_validate(service_request)
+    """Devuelve una solicitud por su id (404 si no existe).
+
+    Usa cache-aside con Redis; el header `X-Cache` dice si vino del cache (`HIT`),
+    de Postgres (`MISS`) o de Postgres porque Redis no respondió (`BYPASS`).
+    """
+    result = await service.get_cached(service_request_id)
+    response.headers["X-Cache"] = result.cache_status
+    return result.service_request
 
 
 @router.get(

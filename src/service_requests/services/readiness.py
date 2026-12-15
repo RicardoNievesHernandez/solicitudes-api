@@ -1,9 +1,9 @@
 """Readiness: verifica que las dependencias de la API respondan.
 
-Postgres ya se verifica con `SELECT 1` real (`db/readiness.py`). Redis y RabbitMQ
-siguen con una conexión TCP al host/puerto; el día 3 pasan a chequeos reales
-(`PING`, conexión AMQP) sin tocar el router: basta con otra implementación de
-`ReadinessCheck`.
+Los tres chequeos son reales: `SELECT 1` a Postgres (`db/readiness.py`), `PING`
+a Redis (`cache/readiness.py`) y una conexión AMQP a RabbitMQ
+(`messaging/readiness.py`). Cada adaptador traduce sus excepciones a
+`TimeoutError` o `ConnectionError` (built-in) para que `describe()` las entienda.
 """
 
 import asyncio
@@ -21,23 +21,6 @@ class ReadinessCheck(Protocol):
     def name(self) -> str: ...
 
     async def check(self) -> None: ...
-
-
-@dataclass(frozen=True, slots=True)
-class TcpCheck:
-    """Abre (y cierra) una conexión TCP; falla si no se logra dentro del timeout."""
-
-    name: str
-    host: str
-    port: int
-    timeout_seconds: float
-
-    async def check(self) -> None:
-        # Deja propagar TimeoutError y OSError: quien ejecuta los chequeos los traduce.
-        async with asyncio.timeout(self.timeout_seconds):
-            _, writer = await asyncio.open_connection(self.host, self.port)
-            writer.close()
-            await writer.wait_closed()
 
 
 @dataclass(frozen=True, slots=True)
