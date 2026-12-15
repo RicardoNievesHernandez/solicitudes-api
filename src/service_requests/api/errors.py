@@ -5,6 +5,7 @@ con `type="about:blank"` y `title` igual a la frase HTTP estándar; el detalle
 específico va en `detail`.
 """
 
+import logging
 from collections.abc import Mapping
 from http import HTTPStatus
 from typing import Any
@@ -24,6 +25,8 @@ from service_requests.domain.errors import (
 from service_requests.schemas.problem import ProblemDetails
 
 PROBLEM_JSON = "application/problem+json"
+
+logger = logging.getLogger(__name__)
 
 # Código HTTP de cada error de dominio. Se busca recorriendo el MRO, así una
 # subclase nueva hereda el código de su padre si no tiene uno propio.
@@ -100,9 +103,19 @@ async def domain_error_handler(request: Request, exc: Exception) -> JSONResponse
 
 
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    """500 genérico: nunca expone el mensaje de la excepción."""
+    """500 genérico: registra la excepción pero nunca expone su mensaje.
+
+    Starlette lo ejecuta en `ServerErrorMiddleware`, por fuera de
+    `RequestIdMiddleware`: por eso el `X-Request-ID` se agrega aquí.
+    """
+    logger.exception("unhandled_error", exc_info=exc)
+    request_id: str | None = getattr(request.state, "request_id", None)
+    headers = {"X-Request-ID": request_id} if request_id is not None else None
     return problem_response(
-        request, HTTPStatus.INTERNAL_SERVER_ERROR, "Internal server error"
+        request,
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+        "Internal server error",
+        headers=headers,
     )
 
 

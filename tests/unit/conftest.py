@@ -1,10 +1,12 @@
-"""Fixtures de pruebas unitarias: servicio sobre repositorios falsos (sin Docker)."""
+"""Fixtures unitarias: servicio sobre implementaciones falsas (sin Docker)."""
 
 from collections.abc import AsyncIterator
 
 import pytest
 from fakes import (
+    FakeOutboxRepository,
     FakeRequestTypeRepository,
+    FakeServiceRequestCache,
     FakeServiceRequestRepository,
     seed_request_types,
 )
@@ -26,10 +28,23 @@ def fake_types() -> FakeRequestTypeRepository:
 
 
 @pytest.fixture
+def fake_outbox() -> FakeOutboxRepository:
+    return FakeOutboxRepository()
+
+
+@pytest.fixture
+def fake_cache() -> FakeServiceRequestCache:
+    return FakeServiceRequestCache()
+
+
+@pytest.fixture
 def service(
-    fake_requests: FakeServiceRequestRepository, fake_types: FakeRequestTypeRepository
+    fake_requests: FakeServiceRequestRepository,
+    fake_types: FakeRequestTypeRepository,
+    fake_outbox: FakeOutboxRepository,
+    fake_cache: FakeServiceRequestCache,
 ) -> ServiceRequestService:
-    return ServiceRequestService(fake_requests, fake_types)
+    return ServiceRequestService(fake_requests, fake_types, fake_outbox, fake_cache)
 
 
 @pytest.fixture

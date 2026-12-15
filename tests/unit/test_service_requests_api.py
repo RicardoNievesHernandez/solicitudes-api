@@ -1,8 +1,9 @@
-"""Pruebas del router de solicitudes con el servicio sobre repositorios falsos."""
+"""Pruebas del router de solicitudes con el servicio sobre implementaciones falsas."""
 
 import uuid
 
 import pytest
+from fakes import FakeOutboxRepository, FakeServiceRequestCache
 from httpx import AsyncClient
 
 PROBLEM_JSON = "application/problem+json"
@@ -134,3 +135,57 @@ async def test_openapi_documents_problem_responses(api_client: AsyncClient) -> N
     assert "422" in post_responses
     get_responses = paths["/service-requests/{service_request_id}"]["get"]["responses"]
     assert "404" in get_responses
+
+
+async def test_post_passes_request_id_to_outbox(
+    api_client: AsyncClient, fake_outbox: FakeOutboxRepository
+) -> None:
+    response = await api_client.post(
+        "/service-requests", json=BODY, headers={"X-Request-ID": "abc-123"}
+    )
+
+    assert response.status_code == 201
+    assert response.headers["x-request-id"] == "abc-123"
+    assert fake_outbox.messages[0].request_id == "abc-123"
+
+
+async def test_get_returns_x_cache_miss_then_hit(api_client: AsyncClient) -> None:
+    created = (await api_client.post("/service-requests", json=BODY)).json()
+
+    first = await api_client.get(f"/service-requests/{created['id']}")
+    second = await api_client.get(f"/service-requests/{created['id']}")
+
+    assert first.status_code == second.status_code == 200
+    assert first.headers["x-cache"] == "MISS"
+    assert second.headers["x-cache"] == "HIT"
+    assert first.json() == second.json() == created
+
+
+async def test_get_returns_bypass_when_cache_fails(
+    api_client: AsyncClient, fake_cache: FakeServiceRequestCache
+) -> None:
+    created = (await api_client.post("/service-requests", json=BODY)).json()
+    fake_cache.fail_get = True
+
+    response = await api_client.get(f"/service-requests/{created['id']}")
+
+    assert response.status_code == 200
+    assert response.headers["x-cache"] == "BYPASS"
+    assert response.json() == created
+
+
+async def test_get_404_has_no_x_cache(api_client: AsyncClient) -> None:
+    response = await api_client.get(f"/service-requests/{uuid.uuid4()}")
+
+    assert response.status_code == 404
+    assert response.headers["content-type"] == PROBLEM_JSON
+    assert "x-cache" not in response.headers
+
+
+async def test_openapi_documents_x_cache(api_client: AsyncClient) -> None:
+    paths = (await api_client.get("/openapi.json")).json()["paths"]
+
+    responses = paths["/service-requests/{service_request_id}"]["get"]["responses"]
+    x_cache = responses["200"]["headers"]["X-Cache"]
+    assert x_cache["schema"]["enum"] == ["HIT", "MISS", "BYPASS"]
+    assert "404" in responses

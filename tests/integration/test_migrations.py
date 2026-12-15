@@ -43,7 +43,7 @@ async def test_upgrade_downgrade_upgrade(engine: AsyncEngine) -> None:
         version = await connection.scalar(
             text("SELECT version_num FROM alembic_version")
         )
-        assert version == "0002"
+        assert version == "0003"
 
 
 async def test_models_match_migrations(engine: AsyncEngine) -> None:
@@ -74,3 +74,17 @@ async def test_schema_constraint_names(engine: AsyncEngine) -> None:
         "ix_service_requests_status_created_at",
         "ix_outbox_unpublished",
     } <= found
+
+
+async def test_outbox_request_id_column(engine: AsyncEngine) -> None:
+    def columns(sync_connection: Connection) -> dict[str, dict[str, object]]:
+        return {
+            c["name"]: dict(c) for c in inspect(sync_connection).get_columns("outbox")
+        }
+
+    async with engine.connect() as connection:
+        found = await connection.run_sync(columns)
+
+    request_id = found["request_id"]
+    assert request_id["nullable"] is True
+    assert str(request_id["type"]) == "VARCHAR(64)"

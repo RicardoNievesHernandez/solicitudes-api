@@ -1,17 +1,21 @@
-"""Fixtures de integración: PostgreSQL real en un contenedor (testcontainers).
+"""Fixtures de integración: PostgreSQL, Redis y RabbitMQ reales (testcontainers).
 
 Si Docker no responde, las pruebas de integración se saltan (skip). En Windows,
 si el contenedor auxiliar Ryuk falla, define `TESTCONTAINERS_RYUK_DISABLED=true`.
 """
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator, Iterator
 
+import aio_pika
 import pytest
+from aio_pika.abc import AbstractChannel
 from alembic import command
 from alembic_helpers import alembic_config, run_alembic
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
+from app_helpers import app_client
+from httpx import AsyncClient
+from redis.asyncio import Redis
 from sqlalchemy import URL, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -20,11 +24,13 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from testcontainers.community.postgres import PostgresContainer
+from testcontainers.community.redis import RedisContainer
+from testcontainers.core.container import DockerContainer
+from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
-from service_requests.api.deps import get_sessionmaker, get_settings
 from service_requests.config import Settings
 from service_requests.db.session import create_sessionmaker
-from service_requests.main import create_app
+from service_requests.messaging.topology import PROCESS_QUEUE, declare_topology
 
 
 async def _upgrade_head(url: URL) -> None:
@@ -77,15 +83,86 @@ def sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
     return create_sessionmaker(engine)
 
 
+def _stop_quietly(container: DockerContainer) -> None:
+    """Si el arranque falló a medias (p. ej. timeout), no deja el contenedor vivo."""
+    with contextlib.suppress(Exception):
+        container.stop()
+
+
+@pytest.fixture(scope="session")
+def redis_url() -> Iterator[str]:
+    """Arranca Redis 7 una vez por sesión de pruebas."""
+    container = RedisContainer("redis:7")
+    try:
+        container.start()
+    except Exception as exc:
+        _stop_quietly(container)
+        pytest.skip(f"Docker no disponible: {exc}")
+    try:
+        host = container.get_container_host_ip()
+        port = container.get_exposed_port(6379)
+        yield f"redis://{host}:{port}/0"
+    finally:
+        container.stop()
+
+
+@pytest.fixture
+async def redis_client(redis_url: str) -> AsyncIterator[Redis]:
+    """Cliente por prueba; al terminar deja Redis vacío."""
+    client = Redis.from_url(redis_url, socket_timeout=2, socket_connect_timeout=2)
+    yield client
+    await client.flushdb()
+    await client.aclose()
+
+
+@pytest.fixture(scope="session")
+def rabbitmq_url() -> Iterator[str]:
+    """Arranca RabbitMQ 4 una vez por sesión de pruebas.
+
+    Suele tardar 10-20 s; en una máquina cargada, más de un minuto (el primer
+    arranque habilita los feature flags).
+    """
+    container = (
+        DockerContainer("rabbitmq:4-management")
+        .with_env("RABBITMQ_DEFAULT_USER", "test")
+        .with_env("RABBITMQ_DEFAULT_PASS", "test")
+        .with_exposed_ports(5672)
+        .waiting_for(
+            LogMessageWaitStrategy("Server startup complete").with_startup_timeout(120)
+        )
+    )
+    try:
+        container.start()
+    except Exception as exc:
+        _stop_quietly(container)
+        pytest.skip(f"Docker no disponible: {exc}")
+    try:
+        host = container.get_container_host_ip()
+        port = container.get_exposed_port(5672)
+        yield f"amqp://test:test@{host}:{port}/%2F"
+    finally:
+        container.stop()
+
+
+@pytest.fixture
+async def amqp_channel(rabbitmq_url: str) -> AsyncIterator[AbstractChannel]:
+    """Canal con confirms y topología declarada; vacía la cola principal al final."""
+    connection = await aio_pika.connect(rabbitmq_url)
+    channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
+    await declare_topology(channel)
+    queue = await channel.declare_queue(PROCESS_QUEUE, passive=True)
+    await queue.purge()
+    yield channel
+    await queue.purge()
+    await connection.close()
+
+
 @pytest.fixture
 async def db_client(
-    settings: Settings, sessionmaker: async_sessionmaker[AsyncSession]
+    settings: Settings,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
 ) -> AsyncIterator[AsyncClient]:
-    """Cliente HTTP de la app real conectada al Postgres del contenedor."""
-    app: FastAPI = create_app()
-    app.dependency_overrides[get_settings] = lambda: settings
-    app.dependency_overrides[get_sessionmaker] = lambda: sessionmaker
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as http_client:
+    """Cliente HTTP de la app real con el Postgres y el Redis de los contenedores."""
+    async with app_client(settings, sessionmaker, redis_client) as http_client:
         yield http_client

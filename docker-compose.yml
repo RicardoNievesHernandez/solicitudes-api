@@ -37,23 +37,34 @@ services:
       start_period: 5s
 
   rabbitmq:
-    image: rabbitmq:3-management
+    image: rabbitmq:4-management
     restart: unless-stopped
     # Usuario propio: "guest" solo acepta conexiones desde el propio contenedor.
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-solicitudes}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-solicitudes}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_VHOST:-/}
+      # Sin espera activa de los schedulers de Erlang: evita CPU alta en reposo
+      # (Docker Desktop / WSL2 y máquinas con pocos recursos).
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+sbwt none +sbwtdcpu none +sbwtdio none"
     ports:
       - "${RABBITMQ_PORT:-5672}:5672"
       - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
+    # Límite de descriptores razonable: con el valor por defecto de Docker (~1M)
+    # Erlang reserva tablas enormes y el arranque y los comandos CLI se vuelven lentos.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    # rabbitmq-diagnostics arranca una VM de Erlang en cada chequeo: intervalo amplio.
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
+      interval: 30s
+      timeout: 30s
+      retries: 5
+      start_period: 60s
 
 volumes:
   postgres-data:
