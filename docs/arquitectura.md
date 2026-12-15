@@ -74,10 +74,10 @@ sequenceDiagram
     MQ-->>RL: confirm
     RL->>DB: UPDATE outbox SET published_at
     MQ->>W: entrega el mensaje
-    W->>DB: ¿message_id ya está en inbox? → si sí, ack sin reprocesar
-    W->>DB: status = PROCESSING
-    W->>X: llamadas HTTP
-    W->>DB: status = COMPLETED + result + INSERT inbox (una transacción)
+    W->>DB: tx1: ¿message_id en inbox? → si sí, ack sin reprocesar
+    W->>DB: tx1: SELECT … FOR UPDATE + status = PROCESSING
+    W->>X: llamadas HTTP (fuera de transacción)
+    W->>DB: tx2: INSERT inbox + status = COMPLETED + result (una transacción)
     W->>MQ: ack
     C->>A: GET /service-requests/{id}
     A-->>C: {status: COMPLETED, result}
@@ -90,7 +90,7 @@ stateDiagram-v2
     [*] --> PENDING: POST /service-requests
     PENDING --> PROCESSING: el worker toma el mensaje
     PROCESSING --> COMPLETED: integraciones OK
-    PROCESSING --> FAILED: supera MAX_RETRIES
+    PROCESSING --> FAILED: supera MAX_RETRIES o error permanente
     COMPLETED --> [*]
     FAILED --> [*]
 ```
@@ -123,15 +123,22 @@ flowchart LR
     DLX -- "service_requests.process" --> DLQ[service_requests.process.dlq]
 ```
 
-- `messaging/topology.py` la declara de forma idempotente; la usan el relay y (día 4) el worker con argumentos idénticos: redeclarar una cola con argumentos distintos falla con `406 PRECONDITION_FAILED`.
+- `messaging/topology.py` la declara de forma idempotente; la usan el relay y el worker con argumentos idénticos: redeclarar una cola con argumentos distintos falla con `406 PRECONDITION_FAILED`.
 - Las colas son *classic* (un solo nodo, didáctico). En producción, las *quorum queues* replican los mensajes entre nodos; cambiar el tipo exige borrar y recrear la cola.
-- La cola de reintento (`service_requests.process.retry`) llega el día 4 como cola nueva, sin cambiar los argumentos de estas.
+- La ruta de reintento (día 4) se agrega con un exchange y una cola nuevos (`declare_retry_topology`, solo la llama el worker), sin cambiar los argumentos de estas colas. Ver "Reintentos con cola de espera y DLQ".
 
 ### Idempotent Consumer / Inbox (día 4)
 
 **Problema:** RabbitMQ y el outbox garantizan entrega *al menos una vez*, así que el worker puede recibir el mismo mensaje dos veces.
 
-**Solución:** el worker registra el `message_id` en la tabla `inbox` **en la misma transacción** en que guarda el resultado. Si el `message_id` ya existe, hace `ack` sin reprocesar.
+**Solución:** el worker registra el `message_id` en la tabla `inbox` (`message_id VARCHAR(255)` PK, `processed_at`) **en la misma transacción** en que guarda el resultado final. Si el `message_id` ya existe, hace `ack` sin reprocesar.
+
+- El inbox significa "este mensaje ya tuvo resultado final": se escribe con `COMPLETED` **y también con `FAILED`**; un reintento no lo escribe (el reintento conserva el `message_id` y debe procesarse).
+- El procesamiento va en tres pasos (`services/processing.py`), con transacciones cortas y **ninguna llamada HTTP dentro de una transacción**:
+  1. **tx1:** ¿está en el inbox? → ack. `SELECT … FOR UPDATE` de la solicitud; si ya está `COMPLETED|FAILED` → ack; si está `PENDING` → `PROCESSING`. Commit e invalidación del cache.
+  2. **Handler** del tipo de solicitud (APIs externas e interna).
+  3. **tx2:** `INSERT INTO inbox … ON CONFLICT DO NOTHING RETURNING`; sin fila = otro worker ganó → rollback y ack. Si no, estado final + `result`, commit e invalidación del cache.
+- Garantía: **al menos una vez** con efectos idempotentes en Postgres. Si el worker cae entre las llamadas HTTP y tx2, o si dos copias del mismo mensaje se procesan en paralelo, las APIs se llaman otra vez, pero el resultado se guarda una sola vez. Por eso la API interna real debe ser idempotente por `service_request_id`.
 
 ### Cache-aside (día 3)
 
@@ -148,16 +155,50 @@ flowchart LR
 
 ### Reintentos con cola de espera y DLQ (día 4)
 
-- Ante un error, el worker manda el mensaje a `service_requests.process.retry`, que tiene un TTL. Al expirar, RabbitMQ lo regresa a la cola principal.
-- El conteo viaja en el header `x-retry-count`.
-- Al superar `MAX_RETRIES`, el mensaje va a la DLQ (`service_requests.process.dlq`, vía el DLX `service_requests.dlx`) y la solicitud queda en `FAILED`.
-- `MAX_RETRIES` y el TTL se configuran por variables de entorno.
+```mermaid
+flowchart LR
+    R[relay] -- service_request.created --> X{{service_requests<br/>topic}}
+    X --> Q[service_requests.process<br/>DLX=service_requests.dlx]
+    Q --> W[worker]
+    W -- "error transitorio<br/>x-retry-count+1" --> RX{{service_requests.retry<br/>direct}}
+    RX -- service_requests.process.retry --> RQ[service_requests.process.retry<br/>TTL = RETRY_DELAY_SECONDS<br/>DLX=service_requests.retry]
+    RQ -. expira, rk service_requests.process .-> RX
+    RX -- service_requests.process --> Q
+    W -. "reject(requeue=False)<br/>agotó MAX_RETRIES o error permanente" .-> DLX{{service_requests.dlx}}
+    DLX --> DLQ[service_requests.process.dlq]
+```
+
+- Ante un error **transitorio** (5xx, 429, red, timeout, circuito abierto o una excepción inesperada), el worker publica una copia del mensaje en el exchange `service_requests.retry` hacia la cola `service_requests.process.retry`, con `x-retry-count` + 1, y **después** del *publisher confirm* hace `ack` del original. Si la publicación falla, `nack(requeue=True)`.
+- La cola de reintento tiene `x-message-ttl = RETRY_DELAY_SECONDS`: al expirar, RabbitMQ hace *dead-lettering* al mismo exchange con routing key `service_requests.process`, que está enlazado a la cola principal. Es un **retardo fijo**; el backoff exponencial vive en las llamadas HTTP.
+- La copia conserva el `message_id` y los headers propios, pero no los `x-death*` del broker (describen el viaje anterior).
+- Al agotar `MAX_RETRIES`, o ante un error **permanente** (otro 4xx, JSON inválido, payload inválido, tipo sin handler), la solicitud queda en `FAILED` con `result.error = {type, api, message, retry_count}` y el mensaje se rechaza (`reject(requeue=False)`): el DLX `service_requests.dlx` lo lleva a la DLQ. Los mensajes inválidos (sin `message_id`, body no JSON) y las solicitudes inexistentes van directo a la DLQ.
+- Durante los reintentos la solicitud sigue en `PROCESSING`.
+- El worker usa `prefetch_count = WORKER_PREFETCH_COUNT` y ack manual; crea una tarea por mensaje, así que el prefetch es también su concurrencia. Al apagarse deja de consumir y espera hasta 30 s los mensajes en curso.
+- Cambiar `RETRY_DELAY_SECONDS` con la cola ya creada hace fallar el arranque con `406 PRECONDITION_FAILED`: hay que borrar la cola de reintento (ver README).
 
 ### Resiliencia en llamadas HTTP (día 4)
 
-- **Timeouts** explícitos en todos los clientes `httpx`.
-- **Reintentos con backoff** (`tenacity`) para errores transitorios.
-- **Circuit breaker simple:** tras varios fallos seguidos deja de llamar durante un tiempo y falla rápido, para no saturar un servicio que ya está caído.
+`integrations/http.py` define `JsonHttpClient`; hay **un cliente `httpx` y un circuit breaker por API**, así que si httpbin cae, JSONPlaceholder sigue funcionando.
+
+- **Timeouts** explícitos: `HTTP_TIMEOUT_SECONDS` en total y 2 s para conectar.
+- **Reintentos con backoff exponencial y jitter** (`tenacity`): `HTTP_RETRY_ATTEMPTS` intentos, espera `HTTP_RETRY_BACKOFF_SECONDS × 2^n` al azar (máximo 5 s), solo para errores de red, timeouts, 5xx y 429. Un 4xx no se reintenta. Cada reintento registra `http_retry`.
+- **Circuit breaker propio** (`integrations/circuit_breaker.py`): envuelve la llamada lógica completa (con sus reintentos). Tras `CIRCUIT_BREAKER_FAILURE_THRESHOLD` fallos seguidos se abre (`circuit_opened`) y falla rápido con `CircuitOpenError` durante `CIRCUIT_BREAKER_RECOVERY_SECONDS`; luego deja pasar **una** llamada de prueba: si sale bien se cierra, si no se abre otra vez. Un 4xx cuenta como éxito (la API responde). Es por proceso: cada réplica del worker tiene el suyo.
+- Todo error sale como `IntegrationError(api, message, retryable)`: el caso de uso solo mira `retryable` para decidir entre reintento y `FAILED`.
+- En el peor caso, un mensaje hace `HTTP_RETRY_ATTEMPTS × (MAX_RETRIES + 1)` peticiones a una API (12 con los valores por defecto), menos si el circuito se abre.
+
+### Handlers por tipo de solicitud (día 4)
+
+`worker/handlers.py` tiene un handler por `type_code` y un registro (`build_handlers`):
+
+| Tipo | Llama a | `result` |
+|---|---|---|
+| `DOCUMENT_PROCESSING` | API interna + JSONPlaceholder `/posts/{reference_id}` | `{"internal": {...}, "reference": {"id", "title"}}` |
+| `ORDER_PROCESSING` | JSONPlaceholder `/users/{customer_id}` + API interna | `{"customer": {"id", "name", "email"}, "internal": {...}}` |
+| `DATA_ENRICHMENT` | JSONPlaceholder `/users/{user_id}` + httpbin opcional (`simulate_status`, `simulate_delay_seconds` 0-10) | `{"user": {"id", "name", "email", "company"}, "simulated": {...} \| null}` |
+
+Los ids del payload valen 1 por defecto. Un valor inválido es un error permanente (`FAILED` sin reintentos).
+
+**Agregar un tipo nuevo** = una fila en `request_types` (migración de datos) + una clase handler + una línea en `build_handlers`. El consumidor y el caso de uso no cambian. Los handlers dependen de Protocols pequeños (`PostsAndUsersApi`, `FaultApi`, `InternalProcessingApi`) que implementan los clientes de `integrations/`.
 
 ---
 
@@ -182,6 +223,8 @@ flowchart TB
     REPO --> DB[db/<br/>SQLAlchemy]
 ```
 
+Solo `messaging/` conoce aio-pika y solo `integrations/` conoce httpx y tenacity. `services/processing.py` (el caso de uso del worker) depende de los Protocols `ProcessingRepository`, `RequestHandler` y `ServiceRequestCache`.
+
 | Carpeta | Contiene | No debe |
 |---|---|---|
 | `api/` | Routers, dependencias (`Depends`), errores en formato Problem Details (RFC 9457). | Tocar SQLAlchemy ni Redis directamente. |
@@ -191,9 +234,9 @@ flowchart TB
 | `repositories/` | Consultas SQLAlchemy. | Contener reglas de negocio. |
 | `db/` | Engine, sesión y modelos (`models.py`). | — |
 | `cache/`, `messaging/`, `integrations/` | Adaptadores a Redis, RabbitMQ y APIs HTTP. | — |
+| `worker/` | Punto de entrada del worker y handlers por tipo. | — |
 
 **Nota sobre `schemas/`:** `ServiceRequestRead` funciona como **modelo de lectura compartido**: es lo que el cache guarda y devuelve, así que `services/service_requests.py` lo importa. Es la **única** dependencia permitida de `services/` hacia `schemas/`; el resto de `schemas/` sigue siendo exclusivo de la capa HTTP.
-| `worker/` | Punto de entrada del worker y handlers. | — |
 
 ### Principios aplicados
 
@@ -256,25 +299,35 @@ solicitudes-api/
 │   ├── services/
 │   │   ├── readiness.py     # chequeos de disponibilidad (Protocol) en paralelo
 │   │   ├── service_requests.py  # caso de uso + Protocols (repositorios, outbox, cache)
-│   │   └── outbox_relay.py  # caso de uso del relay + Protocols (publisher, outbox pendiente)
+│   │   ├── outbox_relay.py  # caso de uso del relay + Protocols (publisher, outbox pendiente)
+│   │   └── processing.py    # caso de uso del worker + Protocols + IntegrationError
 │   ├── repositories/
 │   │   ├── request_types.py
 │   │   ├── service_requests.py
-│   │   └── outbox.py        # escritura (API) y lectura con SKIP LOCKED (relay)
+│   │   ├── outbox.py        # escritura (API) y lectura con SKIP LOCKED (relay)
+│   │   └── processing.py    # inbox (ON CONFLICT) y SELECT … FOR UPDATE (worker)
 │   ├── db/
-│   │   ├── models.py        # RequestType, ServiceRequest, Outbox
+│   │   ├── models.py        # RequestType, ServiceRequest, Outbox, Inbox
 │   │   ├── session.py       # engine async y sessionmaker
 │   │   └── readiness.py     # chequeo de Postgres (SELECT 1)
 │   ├── cache/
 │   │   ├── redis_cache.py   # cliente de Redis y cache-aside de solicitudes
 │   │   └── readiness.py     # chequeo PING
 │   ├── messaging/
-│   │   ├── topology.py      # exchanges, colas y bindings
+│   │   ├── topology.py      # exchanges, colas y bindings (incluida la ruta de reintento)
 │   │   ├── publisher.py     # mensaje AMQP + publicación con confirms
+│   │   ├── connection.py    # primera conexión con backoff (relay y worker)
+│   │   ├── consumer.py      # ack / reintento / DLQ de cada mensaje
 │   │   ├── readiness.py     # chequeo de conexión AMQP
-│   │   └── outbox_relay.py  # proceso del relay (conexión con backoff, señales)
+│   │   └── outbox_relay.py  # proceso del relay (señales)
 │   ├── integrations/
-│   └── worker/              # __main__.py (proceso)
+│   │   ├── http.py          # JsonHttpClient: timeouts + tenacity + breaker
+│   │   ├── circuit_breaker.py
+│   │   ├── external.py      # JSONPlaceholder y httpbin
+│   │   └── internal.py      # API interna
+│   └── worker/
+│       ├── __main__.py      # proceso del worker (composición, consumo, señales)
+│       └── handlers.py      # un handler por tipo de solicitud + registro
 ├── mock_internal_api/       # solo desarrollo; no va en la imagen de producción
 ├── migrations/              # Alembic
 ├── scripts/

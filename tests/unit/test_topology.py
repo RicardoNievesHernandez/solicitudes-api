@@ -1,11 +1,14 @@
-"""Prueba de `declare_topology` con un canal falso que registra las llamadas."""
+"""`declare_topology` y `declare_retry_topology` con un canal falso que registra."""
 
 from typing import Any, cast
 
 from aio_pika import ExchangeType
 from aio_pika.abc import AbstractChannel
 
-from service_requests.messaging.topology import declare_topology
+from service_requests.messaging.topology import (
+    declare_retry_topology,
+    declare_topology,
+)
 
 
 class FakeExchange:
@@ -33,9 +36,16 @@ class FakeChannel:
         return FakeExchange(name)
 
     async def declare_queue(
-        self, name: str, durable: bool, arguments: dict[str, Any] | None = None
+        self,
+        name: str,
+        durable: bool = False,
+        arguments: dict[str, Any] | None = None,
+        passive: bool = False,
     ) -> FakeQueue:
-        self.calls.append(("queue", name, durable, arguments))
+        if passive:
+            self.calls.append(("passive_queue", name))
+        else:
+            self.calls.append(("queue", name, durable, arguments))
         return FakeQueue(name, self.calls)
 
 
@@ -71,3 +81,38 @@ async def test_declare_topology_order_and_arguments() -> None:
         ),
     ]
     assert cast(FakeExchange, exchange).name == "service_requests"
+
+
+async def test_declare_retry_topology() -> None:
+    channel = FakeChannel()
+
+    exchange = await declare_retry_topology(cast(AbstractChannel, channel), 5000)
+
+    assert channel.calls == [
+        ("exchange", "service_requests.retry", ExchangeType.DIRECT, True),
+        (
+            "queue",
+            "service_requests.process.retry",
+            True,
+            {
+                "x-message-ttl": 5000,
+                "x-dead-letter-exchange": "service_requests.retry",
+                "x-dead-letter-routing-key": "service_requests.process",
+            },
+        ),
+        (
+            "bind",
+            "service_requests.process.retry",
+            "service_requests.retry",
+            "service_requests.process.retry",
+        ),
+        # La cola principal no se redeclara (sin riesgo de 406): solo se enlaza.
+        ("passive_queue", "service_requests.process"),
+        (
+            "bind",
+            "service_requests.process",
+            "service_requests.retry",
+            "service_requests.process",
+        ),
+    ]
+    assert cast(FakeExchange, exchange).name == "service_requests.retry"

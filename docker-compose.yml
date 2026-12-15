@@ -1,7 +1,34 @@
-# Infraestructura local: PostgreSQL, Redis y RabbitMQ.
+# Entorno local: PostgreSQL, Redis y RabbitMQ, más el worker, el outbox relay y
+# la API interna simulada. La API se corre en el host (el día 5 entra a Compose).
 # Compose lee .env automáticamente; cada variable tiene un valor por defecto
 # para que funcione aun sin .env.
 name: solicitudes-api
+
+# Base de los servicios de Python. Sin Dockerfile todavía (día 5): imagen oficial
+# de uv con Python 3.14 y el código montado desde el host.
+x-python-app: &python-app
+  image: ghcr.io/astral-sh/uv:0.13.13-python3.14-trixie-slim
+  working_dir: /app
+  restart: unless-stopped
+  volumes:
+    - .:/app
+    - uv-cache:/root/.cache/uv
+  environment: &python-app-env
+    # El venv vive fuera del bind mount: no choca con el .venv de Windows del host.
+    UV_PROJECT_ENVIRONMENT: /opt/venv
+    # El cache está en otro volumen: copiar en lugar de usar hardlinks.
+    UV_LINK_MODE: copy
+    # El .env montado trae valores para el HOST (localhost y puertos publicados,
+    # p. ej. POSTGRES_PORT=15432). Las variables de entorno tienen prioridad sobre
+    # .env en pydantic-settings: aquí se fijan hosts Y puertos internos de la red
+    # de Compose.
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    REDIS_HOST: redis
+    REDIS_PORT: "6379"
+    RABBITMQ_HOST: rabbitmq
+    RABBITMQ_PORT: "5672"
+    INTERNAL_API_BASE_URL: http://mock-internal-api:8000
 
 services:
   postgres:
@@ -66,7 +93,51 @@ services:
       retries: 5
       start_period: 60s
 
+  # API interna simulada (latencia y errores configurables con MOCK_*).
+  mock-internal-api:
+    <<: *python-app
+    command:
+      ["uv", "run", "--locked", "--no-dev", "uvicorn", "mock_internal_api.main:app",
+       "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *python-app-env
+      MOCK_LATENCY_MS: ${MOCK_LATENCY_MS:-100}
+      MOCK_ERROR_RATE: ${MOCK_ERROR_RATE:-0}
+      MOCK_ERROR_STATUS: ${MOCK_ERROR_STATUS:-503}
+      MOCK_FAIL_FIRST_N: ${MOCK_FAIL_FIRST_N:-0}
+    ports:
+      - "${MOCK_INTERNAL_API_PORT:-8081}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      # El primer arranque sincroniza las dependencias.
+      start_period: 60s
+
+  # Publica en RabbitMQ los eventos pendientes del outbox.
+  outbox-relay:
+    <<: *python-app
+    command: ["uv", "run", "--locked", "--no-dev", "python", "-m", "service_requests.messaging.outbox_relay"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  # Consume service_requests.process y procesa cada solicitud.
+  worker:
+    <<: *python-app
+    command: ["uv", "run", "--locked", "--no-dev", "python", "-m", "service_requests.worker"]
+    # Al apagarse espera hasta 30 s los mensajes en curso; Docker manda SIGKILL a
+    # los 10 s por defecto.
+    stop_grace_period: 40s
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      mock-internal-api: { condition: service_healthy }
+
 volumes:
   postgres-data:
   redis-data:
   rabbitmq-data:
+  uv-cache:

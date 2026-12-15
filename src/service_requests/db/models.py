@@ -120,3 +120,19 @@ class Outbox(Base):
     published_at: Mapped[datetime | None]
     # X-Request-ID de la petición que originó el evento (viaja como correlation_id).
     request_id: Mapped[str | None] = mapped_column(String(64))
+
+
+class Inbox(Base):
+    """Mensajes ya procesados con resultado final (patrón Idempotent Consumer).
+
+    El worker inserta el `message_id` en la misma transacción que el resultado
+    (`COMPLETED` o `FAILED`); un reintento no lo escribe. Si el mensaje llega
+    otra vez, lo encuentra aquí y hace ack sin reprocesar.
+    """
+
+    __tablename__ = "inbox"
+
+    # message_id de AMQP (hoy, el id del outbox). Texto: el inbox no depende de
+    # quién publica el mensaje.
+    message_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    processed_at: Mapped[datetime] = mapped_column(server_default=func.now())

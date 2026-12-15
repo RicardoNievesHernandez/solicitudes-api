@@ -30,7 +30,17 @@ from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
 from service_requests.config import Settings
 from service_requests.db.session import create_sessionmaker
-from service_requests.messaging.topology import PROCESS_QUEUE, declare_topology
+from service_requests.messaging.topology import (
+    DEAD_LETTER_QUEUE,
+    PROCESS_QUEUE,
+    RETRY_QUEUE,
+    declare_retry_topology,
+    declare_topology,
+)
+
+# TTL de la cola de reintento en las pruebas. Debe ser el MISMO en toda la
+# sesión: redeclarar la cola con otro valor falla con 406 PRECONDITION_FAILED.
+RETRY_TTL_MS_FOR_TESTS = 200
 
 
 async def _upgrade_head(url: URL) -> None:
@@ -74,7 +84,7 @@ async def engine(postgres_url: URL) -> AsyncIterator[AsyncEngine]:
     db_engine = create_async_engine(postgres_url)
     yield db_engine
     async with db_engine.begin() as connection:
-        await connection.execute(text("TRUNCATE service_requests, outbox"))
+        await connection.execute(text("TRUNCATE service_requests, outbox, inbox"))
     await db_engine.dispose()
 
 
@@ -146,14 +156,23 @@ def rabbitmq_url() -> Iterator[str]:
 
 @pytest.fixture
 async def amqp_channel(rabbitmq_url: str) -> AsyncIterator[AbstractChannel]:
-    """Canal con confirms y topología declarada; vacía la cola principal al final."""
+    """Canal con confirms y topología completa (incluido el reintento).
+
+    Vacía la cola principal, la de reintento y la DLQ al empezar y al terminar.
+    """
     connection = await aio_pika.connect(rabbitmq_url)
     channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
     await declare_topology(channel)
-    queue = await channel.declare_queue(PROCESS_QUEUE, passive=True)
-    await queue.purge()
+    await declare_retry_topology(channel, RETRY_TTL_MS_FOR_TESTS)
+    queues = [
+        await channel.declare_queue(name, passive=True)
+        for name in (PROCESS_QUEUE, RETRY_QUEUE, DEAD_LETTER_QUEUE)
+    ]
+    for queue in queues:
+        await queue.purge()
     yield channel
-    await queue.purge()
+    for queue in queues:
+        await queue.purge()
     await connection.close()
 
 

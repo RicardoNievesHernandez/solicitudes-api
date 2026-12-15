@@ -31,6 +31,17 @@ SETTINGS_VARS = (
     "OUTBOX_BATCH_SIZE",
     "LOG_LEVEL",
     "HEALTH_CHECK_TIMEOUT_SECONDS",
+    "WORKER_PREFETCH_COUNT",
+    "MAX_RETRIES",
+    "RETRY_DELAY_SECONDS",
+    "HTTP_TIMEOUT_SECONDS",
+    "HTTP_RETRY_ATTEMPTS",
+    "HTTP_RETRY_BACKOFF_SECONDS",
+    "CIRCUIT_BREAKER_FAILURE_THRESHOLD",
+    "CIRCUIT_BREAKER_RECOVERY_SECONDS",
+    "JSONPLACEHOLDER_BASE_URL",
+    "HTTPBIN_BASE_URL",
+    "INTERNAL_API_BASE_URL",
 )
 
 
@@ -61,6 +72,25 @@ def test_settings_defaults() -> None:
     assert settings.rabbitmq_user == "solicitudes"
     assert settings.rabbitmq_vhost == "/"
     assert settings.log_level == "INFO"
+    assert settings.worker_prefetch_count == 10
+    assert settings.max_retries == 3
+    assert settings.retry_delay_seconds == 5
+    assert settings.http_timeout_seconds == 5.0
+    assert settings.http_retry_attempts == 3
+    assert settings.http_retry_backoff_seconds == 0.5
+    assert settings.circuit_breaker_failure_threshold == 5
+    assert settings.circuit_breaker_recovery_seconds == 30.0
+    assert settings.jsonplaceholder_base_url == "https://jsonplaceholder.typicode.com"
+    assert settings.httpbin_base_url == "https://httpbin.org"
+    assert settings.internal_api_base_url == "http://localhost:8081"
+
+
+def test_retry_delay_ms(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings(_env_file=None).retry_delay_ms == 5000
+
+    monkeypatch.setenv("RETRY_DELAY_SECONDS", "2")
+
+    assert Settings(_env_file=None).retry_delay_ms == 2000
 
 
 def test_settings_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -131,6 +161,11 @@ def test_settings_repr_hides_rabbitmq_password(
         ("LOG_LEVEL", "verbose"),
         ("OUTBOX_BATCH_SIZE", "0"),
         ("REDIS_TIMEOUT_SECONDS", "0"),
+        ("MAX_RETRIES", "-1"),
+        ("WORKER_PREFETCH_COUNT", "0"),
+        ("HTTP_RETRY_ATTEMPTS", "0"),
+        ("RETRY_DELAY_SECONDS", "0"),
+        ("HTTP_RETRY_BACKOFF_SECONDS", "-1"),
     ],
 )
 def test_settings_rejects_invalid_values(
